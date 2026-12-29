@@ -9,11 +9,16 @@ library(xtable)
 # Load dat
 uncert <- read_csv("data/lucid/Uncertainty+Effect+replication_January+28,+2023_20.38.zip")
 
-# Filter attn_check
-uncert$attn_checkc <- uncert$attn_check == "Extremely interested,Very interested"
-
-# Filter those who consent and not preview
-fin_dat <- uncert[uncert$consent == 'Yes' & uncert$DistributionChannel != "preview" & uncert$attn_checkc, ]
+# Count one completed response per person. The earliest passing completion
+# resolves repeat submissions without consulting outcomes or payment records.
+passes <- uncert %>%
+  filter(consent == "Yes", DistributionChannel == "anonymous", Finished == "True",
+         attn_check == "Extremely interested,Very interested")
+stopifnot(!anyNA(passes$rid))
+fin_dat <- passes %>%
+  arrange(EndDate, StartDate, ResponseId) %>%
+  distinct(rid, .keep_all = TRUE)
+stopifnot(nrow(passes) == 674, nrow(fin_dat) == 673)
 
 ## Recoding
 ## -----------
@@ -83,14 +88,17 @@ fin_dat <- fin_dat %>%
                        "original_uncertain" = "Uncertain choice"))
 
 lucid_dat <- fin_dat[, c("sure_choice", "ResponseId", "cond", "numeracy")] %>% rename(uncertainty_exp = cond)
+stopifnot(sum(fin_dat$cond == "direct" & fin_dat$sure_choice) == 120)
 ### Analysis
 exp1 <- fin_dat %>%
   filter(cond != "direct") %>%
   group_by(cond) %>%
-  summarise(mean(sure_choice), se = sd(sure_choice)/sqrt(n()))
+  summarise(count = n(), cash = sum(sure_choice), mean(sure_choice), se = sd(sure_choice)/sqrt(n()))
 
+stopifnot(identical(exp1$count, c(166L, 179L, 156L)),
+          identical(exp1$cash, c(60L, 80L, 96L)))
 latex_exp1 <- xtable(exp1, caption = "Means and SEs from Experiment 1", label = "table:lucid_means")
-print(latex_exp1, include.rownames = FALSE, caption.placement = "top", file = "tabs/lucid_exp1.tex")
+writeLines(trimws(capture.output(print(latex_exp1, include.rownames = FALSE, caption.placement = "top", comment = FALSE)), which = "right"), "tabs/lucid_exp1.tex")
 
 confidence_intervals <- fin_dat  %>%
   filter(cond != "direct") %>%
@@ -148,6 +156,6 @@ fin_dat %>%
 
 ### By follow-up estimate
 fin_dat %>%
-  group_by(cond, followup >= 50) %>%
+  group_by(cond, followup_n >= 50) %>%
   summarise(mean(sure_choice))
 
