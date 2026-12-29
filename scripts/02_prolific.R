@@ -4,43 +4,21 @@ library(readr)
 library(tidyr)
 library(ggplot2)
 library(knitr)
+library(xtable)
 
 # Load dat
 uncert <- read_csv("data/prolific/Bot research_April 30, 2023_21.46.csv")
 
-# Prolific
-prolific_1 <- read_csv("data/prolific/prolific_export_644c0bbca40d3cd7cb3c7c7f.csv")
-prolific_2 <- read_csv("data/prolific/prolific_export_644d3a9ebcd1c388bd1a262e.csv")
-prolific_3 <- read_csv("data/prolific/prolific_export_6440131f3fd384272e37636e.csv")
-
-prolific   <- rbind(prolific_1, prolific_2, prolific_3)
-
-# Filter attn_check
-uncert$attn_checkc <- uncert$attn == "Extremely interested,Very interested"
-
-# Left join
-all_dat <- uncert %>% 
-  left_join(prolific, by = c("prolific_id" = "Participant id"))
-
-# Filter those who consent and not preview
-fin_dat <- all_dat %>% 
-  filter(consent == 'Yes' & DistributionChannel != "preview" & !is.na(prolific_id) & attn_checkc & bonus != '.50' & bonus != '1')
-
-# Bonus via prolific
-bon <- fin_dat %>% filter(!is.na(bonus_amt)) %>% select(prolific_id, bonus_amt)
-bon$bonus_amt <- ifelse(grepl("\\.", bon$bonus_amt), paste0("0", bon$bonus_amt), bon$bonus_amt)
-write_csv(bon, file = "data/prolific/bonus_uncertain_cash.csv") # sum(as.numeric(bon$bonus_amt)) ($197)
-fin_dat$yes_to_cash_3_TEXT[!is.na(fin_dat$yes_to_cash_3_TEXT)] #email only gift cards
-a <- fin_dat$prolific_id[!is.na(fin_dat$bonus_certain) & fin_dat$bonus_certain == "$0.25 in cash"]
-b <- fin_dat$prolific_id[!is.na(fin_dat$bonus_uncertain) & fin_dat$bonus_uncertain == "$0.25 in cash"]
-c <- fin_dat$prolific_id[!is.na(fin_dat$bonus_with_pre_ev) & fin_dat$bonus_with_pre_ev == "$0.25 in cash"]
-d <- unique(c(a, b, c))
-e <- d[!(d %in% c("63f77d4f671167ec16eee15c", "62c66885ba0578c9b5a0e4ae", "5e3244f5bac19521aee1a0de", "610da052e73bf3db58b1402f",
-         "60c2dde65a63ca7ad434f658", "5c17a9fbfeaf2c0001c4b19a", "5feca808ebe59297998b5133", "63ed86ca95e89a58884b9677", 
-         "5ea7b7db3021ac19f4c60770", "5e6033dbfb4665381e27f2fc", "57d810f1813eb30001825b65", "61086791465482e3ec238c87", 
-         "63d698429453269de520bbb8", "615defb34adf2f2e2e4bc539"))]
-f <- data.frame(prolific_id = e, bonus = "0.25")
-write_csv(f, file = "data/prolific/bonus_certain.csv")
+# Count one completed response per person. The earliest passing completion
+# resolves repeat submissions without consulting outcomes or payment records.
+passes <- uncert %>%
+  filter(consent == "Yes", DistributionChannel == "anonymous", Finished == "True",
+         attn == "Extremely interested,Very interested")
+stopifnot(!anyNA(passes$PROLIFIC_PID))
+fin_dat <- passes %>%
+  arrange(EndDate, StartDate, ResponseId) %>%
+  distinct(PROLIFIC_PID, .keep_all = TRUE)
+stopifnot(nrow(passes) == 818, nrow(fin_dat) == 816)
 
 ## Recoding
 ## -----------
@@ -92,7 +70,16 @@ ggsave("figs/prolific_numeracy.pdf")
 
 ### Analysis
 
-fin_dat <- fin_dat %>% filter(!is.na(uncertainty_exp))
+# Only the April 30 wave has a question tag. Each person answered all four.
+fin_dat <- fin_dat %>% filter(startsWith(StartDate, "2023-04-30"))
+stopifnot(nrow(fin_dat) == 796, !anyNA(fin_dat$uncertainty_exp))
+paired <- with(fin_dat, (uncertain_choice == "$25 in cash") -
+                 (certain_choice == "$25 in cash"))
+stopifnot(sum(paired == 1) == 127, sum(paired == -1) == 44)
+print(c(gap = mean(paired), se = sd(paired) / sqrt(length(paired))))
+print(tapply(paired, fin_dat$uncertainty_exp, mean))
+print(colSums(select(fin_dat, certain_choice, uncertain_choice,
+                     gigerenzer_choice, ariely_choice) == "$25 in cash"))
 fin_dat <- fin_dat %>% 
   mutate(sure_choice = case_when(
     uncertainty_exp == "ariely_choice" ~ ariely_choice == "$25 in cash",
@@ -112,13 +99,15 @@ fin_dat <- fin_dat %>%
 prolific_exp1 <- fin_dat %>%
   filter(!is.na(uncertainty_exp)) %>%
   group_by(uncertainty_exp) %>%
-  summarise(mean = mean(sure_choice, na.rm = T), 
+  summarise(count = n(), cash = sum(sure_choice), mean = mean(sure_choice),
             se = sd(sure_choice)/sqrt(n()),
             lower = mean - qt(0.975, df = length(sure_choice)-1) * se,
             upper = mean + qt(0.975, df = length(sure_choice)-1) * se)
 
+stopifnot(identical(prolific_exp1$count, c(202L, 193L, 201L, 200L)),
+          identical(prolific_exp1$cash, c(48L, 65L, 41L, 79L)))
 latex_prolific_exp1 <- xtable(prolific_exp1, caption = "Means and SEs from Experiment 1", label = "table:prolific_means")
-print(latex_prolific_exp1, include.rownames = FALSE, caption.placement = "top", file = "tabs/prolific_exp1.tex")
+writeLines(trimws(capture.output(print(latex_prolific_exp1, include.rownames = FALSE, caption.placement = "top", comment = FALSE)), which = "right"), "tabs/prolific_exp1.tex")
 
 # Create the ggplot
 ggplot(prolific_exp1, aes(x = mean, y = uncertainty_exp, xmin = lower, xmax = upper)) +
@@ -166,20 +155,23 @@ fin_dat <- fin_dat %>%
                                 "uncertain" = "Uncertain choice (Bonus)"))
 
 prolific_exp2 <- fin_dat %>%
+  filter(!is.na(sure_choice_bonus)) %>%
   group_by(bonus) %>%
-  summarise(mean = mean(sure_choice_bonus, na.rm = T), 
+  summarise(count = n(), cash = sum(sure_choice_bonus), mean = mean(sure_choice_bonus),
             se = sd(sure_choice_bonus, na.rm = T)/sqrt(n()),
             lower = mean - qt(0.975, df = length(sure_choice_bonus)-1) * se,
             upper = mean + qt(0.975, df = length(sure_choice_bonus)-1) * se)
 
-latex_prolific_exp2 <- xtable(prolific_exp2, caption = "Means and SEs from Experiment 1", label = "table:prolific_means")
-print(latex_prolific_exp2, include.rownames = FALSE, caption.placement = "top", file = "tabs/prolific_exp1.tex")
+stopifnot(identical(prolific_exp2$count, c(282L, 251L, 262L)),
+          identical(prolific_exp2$cash, c(151L, 161L, 127L)))
+latex_prolific_exp2 <- xtable(prolific_exp2, caption = "Means and SEs from Experiment 2", label = "table:prolific_bonus")
+writeLines(trimws(capture.output(print(latex_prolific_exp2, include.rownames = FALSE, caption.placement = "top", comment = FALSE)), which = "right"), "tabs/prolific_exp2.tex")
 
 # Create the ggplot
 ggplot(prolific_exp2, aes(x = mean, y = bonus, xmin = lower, xmax = upper)) +
   geom_point(size = 2, color = "#aaccff") +
   geom_errorbar(width = 0, colour="#0099ff", alpha = .5) +
-  labs(x = "Proportion Choosing $25 in Cash", y = "") +
+  labs(x = "Proportion Choosing $0.25 in Cash", y = "") +
   #geom_text(aes(label = cond), hjust = 0.5, vjust = -0.75, color = "black", size = 3) + 
   geom_text(aes(label = paste(gsub("^0+", "",round(mean, 2)), "\n(",gsub("^0+", "",round(se, 2)),")")),
             hjust = -0.1, vjust = 1.5, color = "black", size = 3) +
@@ -240,19 +232,22 @@ ldat <- ldat %>%
     uncertainty_exp == 'Ask (Bonus)' ~ 'Ask',
     uncertainty_exp == 'Uncertain choice (Bonus)' ~ 'Uncertain choice'
   )) %>%
-  mutate(treat_five = fct_relevel(treat_five, "certain"))
+  mutate(treat_five = fct_relevel(treat_five, "Certain choice"))
 
 summary(lmer(sure_choice ~ treat_five*numeracy + (1|ResponseId), data = ldat))
-summary(lmer(sure_choice ~ treat_five*bonus_or_not*numeracy + (1|ResponseId), data = ldat))
+# Only the fixed card and lottery appear in both tasks.
+shared <- filter(ldat, treat_five %in% c("Certain choice", "Uncertain choice"))
+summary(lmer(sure_choice ~ treat_five*bonus_or_not*numeracy + (1|ResponseId), data = shared))
 
 # Let's do transitions
 small_dat <- fin_dat %>%
-  filter(uncertainty_exp == 'Uncertain choice' | bonus == 'Uncertain choice (Bonus)')
+  filter(uncertainty_exp == 'Uncertain choice' & bonus == 'Uncertain choice (Bonus)')
 table(small_dat$sure_choice, small_dat$sure_choice_bonus)
 
 # Add Lucid Data
 # Funny Simpson's Effect Thing Going on
-big_dat <- rbind(ldat[, c("sure_choice", "ResponseId", "uncertainty_exp", "numeracy")], lucid_dat) %>% 
+big_dat <- rbind(ldat[, c("sure_choice", "ResponseId", "uncertainty_exp", "numeracy")],
+                 filter(lucid_dat, uncertainty_exp != "direct")) %>%
   mutate(uncertainty_exp = relevel(as.factor(uncertainty_exp), ref = "Certain choice"))
 summary(lmer(sure_choice ~ uncertainty_exp + (1|ResponseId), data = big_dat))
 
